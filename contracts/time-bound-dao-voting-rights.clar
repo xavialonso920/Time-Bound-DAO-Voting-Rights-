@@ -7,11 +7,20 @@
 (define-constant err-insufficient-voting-power (err u105))
 (define-constant err-invalid-proposal (err u106))
 (define-constant err-member-not-found (err u107))
+(define-constant err-invalid-reputation (err u108))
 
 (define-constant decay-rate u10)
 (define-constant max-voting-power u1000)
 (define-constant voting-period u1440)
 (define-constant min-voting-power u1)
+(define-constant reputation-decay-rate u1)
+(define-constant max-reputation u1000)
+(define-constant tier-1-threshold u100)
+(define-constant tier-2-threshold u300)
+(define-constant tier-3-threshold u600)
+(define-constant tier-1-multiplier u120)
+(define-constant tier-2-multiplier u150)
+(define-constant tier-3-multiplier u200)
 
 (define-data-var next-proposal-id uint u1)
 (define-data-var dao-name (string-ascii 50) "Time-Bound DAO")
@@ -21,7 +30,9 @@
   {
     voting-power: uint,
     last-refresh: uint,
-    total-contributions: uint
+    total-contributions: uint,
+    reputation: uint,
+    last-activity: uint
   }
 )
 
@@ -115,7 +126,9 @@
           {
             voting-power: max-voting-power,
             last-refresh: stacks-block-height,
-            total-contributions: u0
+            total-contributions: u0,
+            reputation: u0,
+            last-activity: stacks-block-height
           }
         )
         (ok true)
@@ -206,7 +219,11 @@
         { member: tx-sender }
         (merge member-data {
           voting-power: new-power,
-          total-contributions: (+ (get total-contributions member-data) u1)
+          total-contributions: (+ (get total-contributions member-data) u1),
+          reputation: (if (> (+ (get reputation member-data) u10) max-reputation)
+                       max-reputation
+                       (+ (get reputation member-data) u10)),
+          last-activity: stacks-block-height
         })
       )
     )
@@ -255,6 +272,71 @@
     )
     
     (ok amount)
+  )
+)
+
+(define-read-only (calculate-current-reputation (member principal))
+  (match (map-get? members { member: member })
+    member-data
+    (let
+      (
+        (blocks-since-activity (- stacks-block-height (get last-activity member-data)))
+        (reputation-decay (* blocks-since-activity reputation-decay-rate))
+        (current-reputation (if (> reputation-decay (get reputation member-data))
+                           u0
+                           (- (get reputation member-data) reputation-decay)))
+      )
+      (ok current-reputation)
+    )
+    (err err-member-not-found)
+  )
+)
+
+(define-read-only (get-reputation-multiplier (member principal))
+  (match (calculate-current-reputation member)
+    reputation
+    (if (>= reputation tier-3-threshold)
+      (ok tier-3-multiplier)
+      (if (>= reputation tier-2-threshold)
+        (ok tier-2-multiplier)
+        (if (>= reputation tier-1-threshold)
+          (ok tier-1-multiplier)
+          (ok u100)
+        )
+      )
+    )
+    error error
+  )
+)
+
+(define-read-only (calculate-effective-voting-power (member principal))
+  (let
+    (
+      (base-power (unwrap! (calculate-current-voting-power member) err-member-not-found))
+      (multiplier (unwrap! (get-reputation-multiplier member) err-member-not-found))
+      (effective-power (/ (* base-power multiplier) u100))
+    )
+    (ok effective-power)
+  )
+)
+
+(define-public (earn-reputation (amount uint))
+  (let
+    (
+      (member-data (unwrap! (map-get? members { member: tx-sender }) err-member-not-found))
+      (current-reputation (unwrap! (calculate-current-reputation tx-sender) err-member-not-found))
+      (new-reputation (if (> (+ current-reputation amount) max-reputation)
+                       max-reputation
+                       (+ current-reputation amount)))
+    )
+    (map-set members
+      { member: tx-sender }
+      (merge member-data {
+        reputation: new-reputation,
+        last-activity: stacks-block-height
+      })
+    )
+    (ok new-reputation)
   )
 )
 
