@@ -8,6 +8,9 @@
 (define-constant err-invalid-proposal (err u106))
 (define-constant err-member-not-found (err u107))
 (define-constant err-invalid-reputation (err u108))
+(define-constant err-insufficient-treasury-funds (err u109))
+(define-constant err-invalid-funding-amount (err u110))
+(define-constant err-funding-transfer-failed (err u111))
 
 (define-constant decay-rate u10)
 (define-constant max-voting-power u1000)
@@ -21,9 +24,11 @@
 (define-constant tier-1-multiplier u120)
 (define-constant tier-2-multiplier u150)
 (define-constant tier-3-multiplier u200)
+(define-constant max-funding-per-proposal u1000000)
 
 (define-data-var next-proposal-id uint u1)
 (define-data-var dao-name (string-ascii 50) "Time-Bound DAO")
+(define-data-var treasury-balance uint u0)
 
 (define-map members
   { member: principal }
@@ -46,7 +51,10 @@
     no-votes: uint,
     end-block: uint,
     executed: bool,
-    quorum-required: uint
+    quorum-required: uint,
+    funding-amount: uint,
+    funding-recipient: (optional principal),
+    funding-distributed: bool
   }
 )
 
@@ -109,8 +117,13 @@
   (ok {
     name: (var-get dao-name),
     next-proposal-id: (var-get next-proposal-id),
-    current-block: stacks-block-height
+    current-block: stacks-block-height,
+    treasury-balance: (var-get treasury-balance)
   })
+)
+
+(define-read-only (get-treasury-balance)
+  (ok (var-get treasury-balance))
 )
 
 (define-public (join-dao)
@@ -174,7 +187,44 @@
         no-votes: u0,
         end-block: end-block,
         executed: false,
-        quorum-required: quorum
+        quorum-required: quorum,
+        funding-amount: u0,
+        funding-recipient: none,
+        funding-distributed: false
+      }
+    )
+    
+    (var-set next-proposal-id (+ proposal-id u1))
+    (ok proposal-id)
+  )
+)
+
+(define-public (create-funding-proposal (title (string-ascii 100)) (description (string-ascii 500)) (quorum uint) (funding-amount uint) (recipient principal))
+  (let
+    (
+      (proposal-id (var-get next-proposal-id))
+      (end-block (+ stacks-block-height voting-period))
+    )
+    (asserts! (is-some (map-get? members { member: tx-sender })) err-not-authorized)
+    (asserts! (> (len title) u0) err-invalid-proposal)
+    (asserts! (> quorum u0) err-invalid-proposal)
+    (asserts! (> funding-amount u0) err-invalid-funding-amount)
+    (asserts! (<= funding-amount max-funding-per-proposal) err-invalid-funding-amount)
+    
+    (map-set proposals
+      { proposal-id: proposal-id }
+      {
+        creator: tx-sender,
+        title: title,
+        description: description,
+        yes-votes: u0,
+        no-votes: u0,
+        end-block: end-block,
+        executed: false,
+        quorum-required: quorum,
+        funding-amount: funding-amount,
+        funding-recipient: (some recipient),
+        funding-distributed: false
       }
     )
     
@@ -237,14 +287,31 @@
     (
       (proposal (unwrap! (map-get? proposals { proposal-id: proposal-id }) err-proposal-not-found))
       (status (unwrap! (get-proposal-status proposal-id) err-proposal-not-found))
+      (funding-amount (get funding-amount proposal))
+      (funding-recipient (get funding-recipient proposal))
     )
     (asserts! (>= stacks-block-height (get end-block proposal)) err-voting-ended)
     (asserts! (not (get executed status)) err-invalid-proposal)
     (asserts! (get passed status) err-insufficient-voting-power)
     
-    (map-set proposals
-      { proposal-id: proposal-id }
-      (merge proposal { executed: true })
+    (if (and (> funding-amount u0) (is-some funding-recipient))
+      (begin
+        (asserts! (>= (var-get treasury-balance) funding-amount) err-insufficient-treasury-funds)
+        (asserts! (not (get funding-distributed proposal)) err-invalid-proposal)
+        (unwrap! (stx-transfer? funding-amount (as-contract tx-sender) (unwrap-panic funding-recipient)) err-funding-transfer-failed)
+        (var-set treasury-balance (- (var-get treasury-balance) funding-amount))
+        (map-set proposals
+          { proposal-id: proposal-id }
+          (merge proposal { 
+            executed: true,
+            funding-distributed: true
+          })
+        )
+      )
+      (map-set proposals
+        { proposal-id: proposal-id }
+        (merge proposal { executed: true })
+      )
     )
     
     (ok true)
@@ -337,6 +404,49 @@
       })
     )
     (ok new-reputation)
+  )
+)
+
+(define-public (deposit-to-treasury)
+  (let
+    (
+      (member-data (map-get? members { member: tx-sender }))
+    )
+    (asserts! (is-some member-data) err-not-authorized)
+    (let
+      (
+        (deposit-amount (stx-get-balance tx-sender))
+      )
+      (asserts! (> deposit-amount u0) err-invalid-funding-amount)
+      (unwrap! (stx-transfer? deposit-amount tx-sender (as-contract tx-sender)) err-funding-transfer-failed)
+      (var-set treasury-balance (+ (var-get treasury-balance) deposit-amount))
+      (ok deposit-amount)
+    )
+  )
+)
+
+(define-public (deposit-amount-to-treasury (amount uint))
+  (let
+    (
+      (member-data (map-get? members { member: tx-sender }))
+    )
+    (asserts! (is-some member-data) err-not-authorized)
+    (asserts! (> amount u0) err-invalid-funding-amount)
+    (asserts! (>= (stx-get-balance tx-sender) amount) err-insufficient-voting-power)
+    (unwrap! (stx-transfer? amount tx-sender (as-contract tx-sender)) err-funding-transfer-failed)
+    (var-set treasury-balance (+ (var-get treasury-balance) amount))
+    (ok amount)
+  )
+)
+
+(define-public (emergency-withdraw-treasury (amount uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (> amount u0) err-invalid-funding-amount)
+    (asserts! (<= amount (var-get treasury-balance)) err-insufficient-treasury-funds)
+    (unwrap! (as-contract (stx-transfer? amount tx-sender contract-owner)) err-funding-transfer-failed)
+    (var-set treasury-balance (- (var-get treasury-balance) amount))
+    (ok amount)
   )
 )
 
