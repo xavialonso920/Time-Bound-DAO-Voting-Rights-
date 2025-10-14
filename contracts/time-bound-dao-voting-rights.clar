@@ -11,6 +11,10 @@
 (define-constant err-insufficient-treasury-funds (err u109))
 (define-constant err-invalid-funding-amount (err u110))
 (define-constant err-funding-transfer-failed (err u111))
+(define-constant err-self-delegation (err u112))
+(define-constant err-delegation-loop (err u113))
+(define-constant err-delegation-not-found (err u114))
+(define-constant err-cannot-vote-with-delegation (err u115))
 
 (define-constant decay-rate u10)
 (define-constant max-voting-power u1000)
@@ -61,6 +65,11 @@
 (define-map votes
   { proposal-id: uint, voter: principal }
   { vote: bool, power-used: uint }
+)
+
+(define-map vote-delegations
+  { delegator: principal, proposal-id: uint }
+  { delegate: principal, delegated-at: uint }
 )
 
 (define-read-only (get-member-info (member principal))
@@ -124,6 +133,28 @@
 
 (define-read-only (get-treasury-balance)
   (ok (var-get treasury-balance))
+)
+
+(define-read-only (get-delegation (delegator principal) (proposal-id uint))
+  (map-get? vote-delegations { delegator: delegator, proposal-id: proposal-id })
+)
+
+(define-read-only (has-delegated (member principal) (proposal-id uint))
+  (is-some (map-get? vote-delegations { delegator: member, proposal-id: proposal-id }))
+)
+
+(define-read-only (check-delegation-chain (delegator principal) (delegate principal) (proposal-id uint))
+  (if (is-eq delegator delegate)
+    (ok false)
+    (match (map-get? vote-delegations { delegator: delegate, proposal-id: proposal-id })
+      delegation-info
+      (if (is-eq (get delegate delegation-info) delegator)
+        (ok false)
+        (ok true)
+      )
+      (ok true)
+    )
+  )
 )
 
 (define-public (join-dao)
@@ -437,6 +468,106 @@
     (var-set treasury-balance (+ (var-get treasury-balance) amount))
     (ok amount)
   )
+)
+
+(define-public (delegate-vote (proposal-id uint) (delegate principal))
+  (let
+    (
+      (proposal (unwrap! (map-get? proposals { proposal-id: proposal-id }) err-proposal-not-found))
+      (delegator-member (unwrap! (map-get? members { member: tx-sender }) err-member-not-found))
+      (delegate-member (unwrap! (map-get? members { member: delegate }) err-member-not-found))
+      (existing-vote (map-get? votes { proposal-id: proposal-id, voter: tx-sender }))
+      (existing-delegation (map-get? vote-delegations { delegator: tx-sender, proposal-id: proposal-id }))
+    )
+    (asserts! (< stacks-block-height (get end-block proposal)) err-voting-ended)
+    (asserts! (is-none existing-vote) err-already-voted)
+    (asserts! (not (is-eq tx-sender delegate)) err-self-delegation)
+    (asserts! (is-none existing-delegation) err-already-voted)
+    (asserts! (unwrap-panic (check-delegation-chain tx-sender delegate proposal-id)) err-delegation-loop)
+    
+    (map-set vote-delegations
+      { delegator: tx-sender, proposal-id: proposal-id }
+      { delegate: delegate, delegated-at: stacks-block-height }
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (revoke-delegation (proposal-id uint))
+  (let
+    (
+      (proposal (unwrap! (map-get? proposals { proposal-id: proposal-id }) err-proposal-not-found))
+      (delegation (unwrap! (map-get? vote-delegations { delegator: tx-sender, proposal-id: proposal-id }) err-delegation-not-found))
+      (delegate-has-voted (map-get? votes { proposal-id: proposal-id, voter: (get delegate delegation) }))
+    )
+    (asserts! (< stacks-block-height (get end-block proposal)) err-voting-ended)
+    (asserts! (is-none delegate-has-voted) err-cannot-vote-with-delegation)
+    
+    (map-delete vote-delegations { delegator: tx-sender, proposal-id: proposal-id })
+    
+    (ok true)
+  )
+)
+
+(define-public (vote-with-delegations (proposal-id uint) (support bool))
+  (let
+    (
+      (proposal (unwrap! (map-get? proposals { proposal-id: proposal-id }) err-proposal-not-found))
+      (voter-power (unwrap! (calculate-current-voting-power tx-sender) err-member-not-found))
+      (existing-vote (map-get? votes { proposal-id: proposal-id, voter: tx-sender }))
+      (delegated-to-me (has-delegated tx-sender proposal-id))
+    )
+    (asserts! (< stacks-block-height (get end-block proposal)) err-voting-ended)
+    (asserts! (is-none existing-vote) err-already-voted)
+    (asserts! (not delegated-to-me) err-cannot-vote-with-delegation)
+    (asserts! (>= voter-power min-voting-power) err-insufficient-voting-power)
+    
+    (let
+      (
+        (total-power (calculate-delegated-power tx-sender proposal-id voter-power))
+      )
+      (map-set votes
+        { proposal-id: proposal-id, voter: tx-sender }
+        { vote: support, power-used: total-power }
+      )
+      
+      (if support
+        (map-set proposals
+          { proposal-id: proposal-id }
+          (merge proposal { yes-votes: (+ (get yes-votes proposal) total-power) })
+        )
+        (map-set proposals
+          { proposal-id: proposal-id }
+          (merge proposal { no-votes: (+ (get no-votes proposal) total-power) })
+        )
+      )
+      
+      (let
+        (
+          (member-data (unwrap! (map-get? members { member: tx-sender }) err-member-not-found))
+          (new-power (if (> voter-power min-voting-power) (- voter-power min-voting-power) u0))
+        )
+        (map-set members
+          { member: tx-sender }
+          (merge member-data {
+            voting-power: new-power,
+            total-contributions: (+ (get total-contributions member-data) u1),
+            reputation: (if (> (+ (get reputation member-data) u10) max-reputation)
+                         max-reputation
+                         (+ (get reputation member-data) u10)),
+            last-activity: stacks-block-height
+          })
+        )
+      )
+      
+      (ok total-power)
+    )
+  )
+)
+
+(define-private (calculate-delegated-power (delegate principal) (proposal-id uint) (base-power uint))
+  base-power
 )
 
 (define-public (emergency-withdraw-treasury (amount uint))
