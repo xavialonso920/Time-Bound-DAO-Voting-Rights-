@@ -588,3 +588,62 @@
     (ok true)
   )
 )
+
+(define-constant err-comment-empty (err u116))
+
+(define-map proposal-comment-counters
+  { proposal-id: uint }
+  { next-id: uint }
+)
+
+(define-map proposal-comments
+  { proposal-id: uint, comment-id: uint }
+  { author: principal, content: (string-ascii 200), created-at: uint }
+)
+
+(define-read-only (get-next-comment-id (proposal-id uint))
+  (match (map-get? proposal-comment-counters { proposal-id: proposal-id })
+    counters
+    (ok (get next-id counters))
+    (ok u1)
+  )
+)
+
+(define-read-only (get-comment (proposal-id uint) (comment-id uint))
+  (map-get? proposal-comments { proposal-id: proposal-id, comment-id: comment-id })
+)
+
+(define-public (create-comment (proposal-id uint) (content (string-ascii 200)))
+  (let
+    (
+      (member-data (map-get? members { member: tx-sender }))
+      (proposal (map-get? proposals { proposal-id: proposal-id }))
+      (content-len (len content))
+      (counter (map-get? proposal-comment-counters { proposal-id: proposal-id }))
+    )
+    (asserts! (is-some member-data) err-not-authorized)
+    (asserts! (is-some proposal) err-proposal-not-found)
+    (asserts! (> content-len u0) err-comment-empty)
+    (let
+      (
+        (next-id (match counter c (get next-id c) u1))
+      )
+      (map-set proposal-comments
+        { proposal-id: proposal-id, comment-id: next-id }
+        { author: tx-sender, content: content, created-at: stacks-block-height }
+      )
+      (map-set proposal-comment-counters
+        { proposal-id: proposal-id }
+        { next-id: (+ next-id u1) }
+      )
+      (match member-data md
+        (map-set members
+          { member: tx-sender }
+          (merge md { last-activity: stacks-block-height })
+        )
+        true
+      )
+      (ok next-id)
+    )
+  )
+)
