@@ -647,3 +647,121 @@
     )
   )
 )
+
+(define-constant err-whitelist-disabled (err u117))
+(define-constant err-not-creator (err u118))
+(define-constant err-not-whitelisted (err u119))
+
+(define-map proposal-access
+  { proposal-id: uint }
+  { whitelist-mode: bool }
+)
+
+(define-map proposal-voter-whitelist
+  { proposal-id: uint, member: principal }
+  { allowed: bool }
+)
+
+(define-read-only (is-whitelist-enabled (proposal-id uint))
+  (match (map-get? proposal-access { proposal-id: proposal-id })
+    access
+    (ok (get whitelist-mode access))
+    (ok false)
+  )
+)
+
+(define-read-only (is-member-whitelisted (proposal-id uint) (member principal))
+  (match (map-get? proposal-voter-whitelist { proposal-id: proposal-id, member: member })
+    entry
+    (ok (get allowed entry))
+    (ok false)
+  )
+)
+
+(define-public (set-proposal-whitelist-mode (proposal-id uint) (enabled bool))
+  (let
+    (
+      (proposal (unwrap! (map-get? proposals { proposal-id: proposal-id }) err-proposal-not-found))
+    )
+    (asserts! (or (is-eq tx-sender (get creator proposal)) (is-eq tx-sender contract-owner)) err-not-creator)
+    (map-set proposal-access
+      { proposal-id: proposal-id }
+      { whitelist-mode: enabled }
+    )
+    (ok enabled)
+  )
+)
+
+(define-public (whitelist-member (proposal-id uint) (member principal))
+  (let
+    (
+      (proposal (unwrap! (map-get? proposals { proposal-id: proposal-id }) err-proposal-not-found))
+    )
+    (asserts! (or (is-eq tx-sender (get creator proposal)) (is-eq tx-sender contract-owner)) err-not-creator)
+    (map-set proposal-voter-whitelist
+      { proposal-id: proposal-id, member: member }
+      { allowed: true }
+    )
+    (ok true)
+  )
+)
+
+(define-public (unwhitelist-member (proposal-id uint) (member principal))
+  (let
+    (
+      (proposal (unwrap! (map-get? proposals { proposal-id: proposal-id }) err-proposal-not-found))
+    )
+    (asserts! (or (is-eq tx-sender (get creator proposal)) (is-eq tx-sender contract-owner)) err-not-creator)
+    (map-delete proposal-voter-whitelist { proposal-id: proposal-id, member: member })
+    (ok true)
+  )
+)
+
+(define-public (vote-restricted (proposal-id uint) (support bool))
+  (let
+    (
+      (proposal (unwrap! (map-get? proposals { proposal-id: proposal-id }) err-proposal-not-found))
+      (enabled (unwrap! (is-whitelist-enabled proposal-id) err-whitelist-disabled))
+      (allowed (unwrap! (is-member-whitelisted proposal-id tx-sender) err-not-whitelisted))
+      (current-power (unwrap! (calculate-current-voting-power tx-sender) err-member-not-found))
+      (existing-vote (map-get? votes { proposal-id: proposal-id, voter: tx-sender }))
+    )
+    (asserts! enabled err-whitelist-disabled)
+    (asserts! allowed err-not-whitelisted)
+    (asserts! (< stacks-block-height (get end-block proposal)) err-voting-ended)
+    (asserts! (is-none existing-vote) err-already-voted)
+    (asserts! (>= current-power min-voting-power) err-insufficient-voting-power)
+    (map-set votes
+      { proposal-id: proposal-id, voter: tx-sender }
+      { vote: support, power-used: current-power }
+    )
+    (if support
+      (map-set proposals
+        { proposal-id: proposal-id }
+        (merge proposal { yes-votes: (+ (get yes-votes proposal) current-power) })
+      )
+      (map-set proposals
+        { proposal-id: proposal-id }
+        (merge proposal { no-votes: (+ (get no-votes proposal) current-power) })
+      )
+    )
+    (let
+      (
+        (member-data (unwrap! (map-get? members { member: tx-sender }) err-member-not-found))
+        (new-power (if (> current-power min-voting-power) (- current-power min-voting-power) u0))
+      )
+      (map-set members
+        { member: tx-sender }
+        (merge member-data {
+          voting-power: new-power,
+          total-contributions: (+ (get total-contributions member-data) u1),
+          reputation: (if (> (+ (get reputation member-data) u10) max-reputation)
+                       max-reputation
+                       (+ (get reputation member-data) u10)),
+          last-activity: stacks-block-height
+        })
+      )
+    )
+    (ok current-power)
+  )
+)
